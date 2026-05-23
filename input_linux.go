@@ -40,12 +40,14 @@ func inputInit() {
 	initXdoWorker()
 	go func() {
 		for {
-			time.Sleep(5 * time.Second)
+			time.Sleep(500 * time.Millisecond)
 			disp, xauth := getXDisplay()
 			if disp == "" {
 				disp = ":0"
 			}
-			updateScale(disp, xauth)
+			if !updateScale(disp, xauth) {
+				updateScale(":1", xauth)
+			}
 		}
 	}()
 }
@@ -247,34 +249,40 @@ func getXDisplay() (display string, xauth string) {
 }
 
 // getDisplaySize queries actual screen dimensions via xdotool getdisplaygeometry.
+// Returns 0, 0 on failure so the caller can decide whether to keep the previous scale.
 func getDisplaySize(disp, xauth string) (w, h int) {
 	cmd := exec.Command("/usr/bin/xdotool", "getdisplaygeometry")
 	cmd.Env = append(os.Environ(), "DISPLAY="+disp, "XAUTHORITY="+xauth)
 	out, err := cmd.Output()
 	if err != nil {
-		log.Printf("getdisplaygeometry failed: %v, using default scale", err)
-		return int(tvWidth), int(tvHeight)
+		return 0, 0
 	}
 	parts := strings.Fields(strings.TrimSpace(string(out)))
 	if len(parts) != 2 {
-		log.Printf("getdisplaygeometry unexpected output: %q", out)
-		return int(tvWidth), int(tvHeight)
+		return 0, 0
 	}
 	w, _ = strconv.Atoi(parts[0])
 	h, _ = strconv.Atoi(parts[1])
-	if w == 0 || h == 0 {
-		return int(tvWidth), int(tvHeight)
-	}
 	return w, h
 }
 
-func updateScale(disp, xauth string) {
+// updateScale reads the display size and updates scaleX/scaleY.
+// Returns false if the display size could not be determined (scale unchanged).
+func updateScale(disp, xauth string) bool {
 	w, h := getDisplaySize(disp, xauth)
+	if w == 0 || h == 0 {
+		return false
+	}
 	sx := float64(w) / tvWidth
 	sy := float64(h) / tvHeight
+	oldSx := scaleX.Load().(float64)
+	oldSy := scaleY.Load().(float64)
 	scaleX.Store(sx)
 	scaleY.Store(sy)
-	log.Printf("screen size: %dx%d → scale %.4f×%.4f", w, h, sx, sy)
+	if sx != oldSx || sy != oldSy {
+		log.Printf("scale: %dx%d → %.4f×%.4f (was %.4f×%.4f)", w, h, sx, sy, oldSx, oldSy)
+	}
+	return true
 }
 
 func initXdoWorker() {
