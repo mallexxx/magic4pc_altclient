@@ -33,9 +33,21 @@ func init() {
 var moveCh = make(chan [2]int, 1)
 var cmdCh = make(chan string, 64)
 
-// inputInit starts the persistent xdotool worker goroutine.
+// inputInit starts the persistent xdotool worker goroutine and a
+// periodic scale-refresh goroutine so resolution changes (e.g. Proton
+// game mode) are picked up without restarting.
 func inputInit() {
 	initXdoWorker()
+	go func() {
+		for {
+			time.Sleep(5 * time.Second)
+			disp, xauth := getXDisplay()
+			if disp == "" {
+				disp = ":0"
+			}
+			updateScale(disp, xauth)
+		}
+	}()
 }
 
 // inputMove scales TV coords to actual screen size and sends to xdotool.
