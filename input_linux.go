@@ -266,12 +266,57 @@ func getDisplaySize(disp, xauth string) (w, h int) {
 	return w, h
 }
 
+// getGamescopeOutputSize reads the -W and -H arguments from the running
+// gamescope process. These are the compositor OUTPUT dimensions, which stay
+// constant even when a game changes its internal rendering resolution.
+// Returns 0, 0 if gamescope is not found or args are missing.
+func getGamescopeOutputSize() (w, h int) {
+	matches, _ := filepath.Glob("/proc/*/cmdline")
+	for _, f := range matches {
+		data, err := os.ReadFile(f)
+		if err != nil {
+			continue
+		}
+		if !bytes.Contains(data, []byte("gamescope")) {
+			continue
+		}
+		args := bytes.Split(data, []byte{0})
+		for i, a := range args {
+			switch string(a) {
+			case "-W", "--width":
+				if i+1 < len(args) {
+					w, _ = strconv.Atoi(string(args[i+1]))
+				}
+			case "-H", "--height":
+				if i+1 < len(args) {
+					h, _ = strconv.Atoi(string(args[i+1]))
+				}
+			}
+		}
+		if w > 0 && h > 0 {
+			return w, h
+		}
+	}
+	return 0, 0
+}
+
 // updateScale reads the display size and updates scaleX/scaleY.
-// Returns false if the display size could not be determined (scale unchanged).
+// In a gamescope session, uses the gamescope output dimensions (-W/-H args)
+// so that game resolution changes (e.g. Proton dialogs) don't shrink the
+// mouse coordinate space. Returns false if size cannot be determined.
 func updateScale(disp, xauth string) bool {
-	w, h := getDisplaySize(disp, xauth)
-	if w == 0 || h == 0 {
-		return false
+	var w, h int
+	if isGamescopeSession() {
+		w, h = getGamescopeOutputSize()
+		if w == 0 || h == 0 {
+			// Gamescope found but no -W/-H yet; assume TV coord space.
+			w, h = int(tvWidth), int(tvHeight)
+		}
+	} else {
+		w, h = getDisplaySize(disp, xauth)
+		if w == 0 || h == 0 {
+			return false
+		}
 	}
 	sx := float64(w) / tvWidth
 	sy := float64(h) / tvHeight
