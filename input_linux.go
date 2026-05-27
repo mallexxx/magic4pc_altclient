@@ -18,14 +18,19 @@ import (
 	"time"
 )
 
-// scaleX/scaleY: actual screen size / TV coordinate space (1920×1080).
-// Updated after each xdotool start via getdisplaygeometry.
+// scaleX/scaleY: window size (or fallback display size) / TV coordinate space (1920×1080).
+// offsetX/offsetY: window position (origin offset), 0 when window is at (0,0).
+// Updated every 500ms via updateWindowScale.
 var scaleX atomic.Value // float64
 var scaleY atomic.Value // float64
+var offsetX atomic.Value // float64
+var offsetY atomic.Value // float64
 
 func init() {
 	scaleX.Store(1.0)
 	scaleY.Store(1.0)
+	offsetX.Store(0.0)
+	offsetY.Store(0.0)
 }
 
 // cmdCh carries all xdotool commands (keys, clicks).
@@ -45,7 +50,7 @@ func inputInit() {
 		for {
 			time.Sleep(500 * time.Millisecond)
 			disp, xauth := activeDisplay()
-			updateScale(disp, xauth)
+			updateWindowScale(disp, xauth)
 			if disp == lastDisp {
 				continue
 			}
@@ -62,8 +67,10 @@ func inputInit() {
 func inputMove(x, y int) {
 	sx := scaleX.Load().(float64)
 	sy := scaleY.Load().(float64)
-	fx := int(math.Round(float64(x) * sx))
-	fy := int(math.Round(float64(y) * sy))
+	ox := offsetX.Load().(float64)
+	oy := offsetY.Load().(float64)
+	fx := int(math.Round(float64(x)*sx + ox))
+	fy := int(math.Round(float64(y)*sy + oy))
 	if fx == 0 && fy == 0 {
 		return
 	}
@@ -306,11 +313,60 @@ func getXDisplay() (display string, xauth string) {
 	return display, xauth
 }
 
+// --- Window-aware coordinate scaling ---
+
+// windowGeometry holds position and size of the active window.
+type windowGeometry struct {
+	x, y, w, h int
+}
+
+// getWindowGeometry queries the active window's geometry via xdotool.
+// Returns ok=false if the command fails or the window has zero size.
+func getWindowGeometry(disp, xauth string) (windowGeometry, bool) {
+	cmd := exec.Command("/usr/bin/xdotool", "getactivewindow", "getwindowgeometry")
+	cmd.Env = withDisplay(disp, xauth)
+	out, err := cmd.Output()
+	if err != nil {
+		return windowGeometry{}, false
+	}
+	var g windowGeometry
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		line = strings.TrimSpace(line)
+		switch {
+		case strings.HasPrefix(line, "Position:"):
+			// "Position: 100,200 (screen: 100,200)"
+			p := strings.TrimPrefix(line, "Position:")
+			p = strings.Split(p, "(")[0]
+			p = strings.TrimSpace(p)
+			parts := strings.Split(p, ",")
+			if len(parts) == 2 {
+				g.x, _ = strconv.Atoi(strings.TrimSpace(parts[0]))
+				g.y, _ = strconv.Atoi(strings.TrimSpace(parts[1]))
+			}
+		case strings.HasPrefix(line, "Geometry:"):
+			// "Geometry: 288x89"
+			geo := strings.TrimPrefix(line, "Geometry:")
+			geo = strings.TrimSpace(geo)
+			parts := strings.Split(geo, "x")
+			if len(parts) == 2 {
+				gw, _ := strconv.Atoi(strings.TrimSpace(parts[0]))
+				gh, _ := strconv.Atoi(strings.TrimSpace(parts[1]))
+				g.w = gw
+				g.h = gh
+			}
+		}
+	}
+	if g.w == 0 || g.h == 0 {
+		return windowGeometry{}, false
+	}
+	return g, true
+}
+
 // getDisplaySize queries actual screen dimensions via xdotool getdisplaygeometry.
 // Returns 0, 0 on failure so the caller can decide whether to keep the previous scale.
 func getDisplaySize(disp, xauth string) (w, h int) {
 	cmd := exec.Command("/usr/bin/xdotool", "getdisplaygeometry")
-	cmd.Env = append(os.Environ(), "DISPLAY="+disp, "XAUTHORITY="+xauth)
+	cmd.Env = withDisplay(disp, xauth)
 	out, err := cmd.Output()
 	if err != nil {
 		return 0, 0
@@ -324,8 +380,44 @@ func getDisplaySize(disp, xauth string) (w, h int) {
 	return w, h
 }
 
-// updateScale reads actual display size and updates scaleX/scaleY.
-// Returns false if size cannot be determined (scale unchanged).
+// updateWindowScale reads the active window's geometry and updates
+// scaleX/scaleY and offsetX/offsetY for proportional mouse mapping.
+// Falls back to display-level scale if getwindowgeometry fails.
+func updateWindowScale(disp, xauth string) bool {
+	g, ok := getWindowGeometry(disp, xauth)
+	if !ok {
+		// fallback: display-level scale
+		return updateScale(disp, xauth)
+	}
+
+	// Active window found — scale TV coords (1920×1080) proportionally into the window.
+	// TV sends coordinates in 1920×1080 space. We map them to the window's local space:
+	//   x11_x = win_origin_x + tv_x * win_width / 1920
+	//   x11_y = win_origin_y + tv_y * win_height / 1080
+	sx := float64(g.w) / tvWidth
+	sy := float64(g.h) / tvHeight
+	ox := float64(g.x)
+	oy := float64(g.y)
+
+	oldSx := scaleX.Load().(float64)
+	oldSy := scaleY.Load().(float64)
+	oldOx := offsetX.Load().(float64)
+	oldOy := offsetY.Load().(float64)
+
+	scaleX.Store(sx)
+	scaleY.Store(sy)
+	offsetX.Store(ox)
+	offsetY.Store(oy)
+
+	if sx != oldSx || sy != oldSy || ox != oldOx || oy != oldOy {
+		log.Printf("window: pos=%d,%d size=%dx%d → scale=%.4f×%.4f offset=%.0f,%.0f",
+			g.x, g.y, g.w, g.h, sx, sy, ox, oy)
+	}
+	return true
+}
+
+// updateScale (fallback) reads actual display size and updates scaleX/scaleY.
+// Does NOT update offset — keeps it at 0 (no offset for full display).
 func updateScale(disp, xauth string) bool {
 	w, h := getDisplaySize(disp, xauth)
 	if w == 0 || h == 0 {
@@ -337,8 +429,10 @@ func updateScale(disp, xauth string) bool {
 	oldSy := scaleY.Load().(float64)
 	scaleX.Store(sx)
 	scaleY.Store(sy)
+	offsetX.Store(0.0)
+	offsetY.Store(0.0)
 	if sx != oldSx || sy != oldSy {
-		log.Printf("scale: %dx%d → %.4f×%.4f (was %.4f×%.4f)",
+		log.Printf("scale (display): %dx%d → %.4f×%.4f (was %.4f×%.4f)",
 			w, h, sx, sy, oldSx, oldSy)
 	}
 	return true
@@ -364,7 +458,7 @@ func initXdoWorker() {
 				cmd = nil
 			}
 			c := exec.Command("/usr/bin/xdotool", "-")
-			c.Env = append(os.Environ(), "DISPLAY="+disp, "XAUTHORITY="+xauth)
+			c.Env = withDisplay(disp, xauth)
 			s, err := c.StdinPipe()
 			if err != nil {
 				log.Printf("xdotool StdinPipe: %v", err)
@@ -377,7 +471,7 @@ func initXdoWorker() {
 			cmd = c
 			stdin = s
 			log.Printf("xdotool started on %s", disp)
-			go updateScale(disp, xauth)
+			go updateWindowScale(disp, xauth)
 		}
 
 		write := func(line string) {
