@@ -74,6 +74,13 @@ func inputMove(x, y int) {
 	if fx == 0 && fy == 0 {
 		return
 	}
+	// Clamp to zero — xdotool can't handle negative coordinates.
+	if fx < 0 {
+		fx = 0
+	}
+	if fy < 0 {
+		fy = 0
+	}
 	select {
 	case moveCh <- [2]int{fx, fy}:
 	default:
@@ -316,17 +323,43 @@ func getXDisplay() (display string, xauth string) {
 
 // --- Window-aware coordinate scaling ---
 
+// minimumWindowSize — windows smaller than this (in either dimension) are
+// treated as popup menus / tooltips and ignored for letterbox scaling.
+// 280px ensures alerts like 288×89 are included, but dropdown menus (208×160) are not.
+const minimumWindowSize = 280
+
 // windowGeometry holds position and size of the active window.
 type windowGeometry struct {
 	x, y, w, h int
 }
 
-// getWindowGeometry finds the visible, non-trivial window on the display and
-// returns its position and size. Uses xdotool search --onlyvisible to enumerate
-// windows, skipping steamcompmgr, Default IME, and tiny 1×1 artifacts.
-// This works in gamescope where getactivewindow fails but windows exist.
+// getWindowGeometry finds the active (foreground) window on the display.
+// In gamescope, _NET_ACTIVE_WINDOW is unavailable, so we first try to find
+// the window under the mouse cursor via getmouselocation. If that fails or
+// returns a tiny window, we pick the window with the largest ID (most recently
+// opened — gamecope stacks new windows on top). Skips steamcompmgr, Default IME,
+// and tiny 1×1 artifacts.
 func getWindowGeometry(disp, xauth string) (windowGeometry, bool) {
-	// List all visible windows
+	// Strategy 1: window under mouse cursor
+	mouseCmd := exec.Command("/usr/bin/xdotool", "getmouselocation")
+	mouseCmd.Env = withDisplay(disp, xauth)
+	mouseOut, err := mouseCmd.Output()
+	if err == nil {
+		for _, field := range strings.Fields(string(mouseOut)) {
+			if strings.HasPrefix(field, "window:") {
+				winID := strings.TrimPrefix(field, "window:")
+				if id, err := strconv.Atoi(winID); err == nil && id > 0 {
+					if g, ok := queryWindow(disp, xauth, id); ok && g.w >= minimumWindowSize && g.h >= minimumWindowSize {
+						log.Printf("active window (cursor): id=%d size=%dx%d", id, g.w, g.h)
+						return g, true
+					}
+				}
+			}
+		}
+	}
+
+	// Strategy 2: list all visible windows, pick the one with largest ID (most recent).
+	// Drop windows that are entirely inside another window's bounding box (popup menus).
 	cmd := exec.Command("/usr/bin/xdotool", "search", "--onlyvisible", ".")
 	cmd.Env = withDisplay(disp, xauth)
 	out, err := cmd.Output()
@@ -334,6 +367,13 @@ func getWindowGeometry(disp, xauth string) (windowGeometry, bool) {
 		return windowGeometry{}, false
 	}
 	ids := strings.Fields(strings.TrimSpace(string(out)))
+
+	type winInfo struct {
+		id   int
+		g    windowGeometry
+		name string
+	}
+	var wins []winInfo
 	for _, idStr := range ids {
 		id, err := strconv.Atoi(idStr)
 		if err != nil {
@@ -347,50 +387,89 @@ func getWindowGeometry(disp, xauth string) (windowGeometry, bool) {
 		if name == "steamcompmgr" || name == "Default IME" {
 			continue
 		}
-
-		// Get window geometry
-		geo := exec.Command("/usr/bin/xdotool", "getwindowgeometry", fmt.Sprintf("%d", id))
-		geo.Env = withDisplay(disp, xauth)
-		geoOut, err := geo.Output()
-		if err != nil {
+		g, ok := queryWindow(disp, xauth, id)
+		if !ok || g.w <= 5 || g.h <= 5 {
 			continue
 		}
-		var g windowGeometry
-		for _, line := range strings.Split(strings.TrimSpace(string(geoOut)), "\n") {
-			line = strings.TrimSpace(line)
-			switch {
-			case strings.HasPrefix(line, "Position:"):
-				p := strings.TrimPrefix(line, "Position:")
-				p = strings.Split(p, "(")[0]
-				p = strings.TrimSpace(p)
-				parts := strings.Split(p, ",")
-				if len(parts) == 2 {
-					g.x, _ = strconv.Atoi(strings.TrimSpace(parts[0]))
-					g.y, _ = strconv.Atoi(strings.TrimSpace(parts[1]))
-				}
-			case strings.HasPrefix(line, "Geometry:"):
-				geoStr := strings.TrimPrefix(line, "Geometry:")
-				geoStr = strings.TrimSpace(geoStr)
-				parts := strings.Split(geoStr, "x")
-				if len(parts) == 2 {
-					gw, _ := strconv.Atoi(strings.TrimSpace(parts[0]))
-					gh, _ := strconv.Atoi(strings.TrimSpace(parts[1]))
-					g.w = gw
-					g.h = gh
-				}
+		wins = append(wins, winInfo{id, g, name})
+	}
+
+	// Filter out windows that are entirely inside another window (popup menus).
+	var mainWins []winInfo
+	for _, w := range wins {
+		isOverlay := false
+		for _, other := range wins {
+			if other.id == w.id {
+				continue
+			}
+			// w is inside other if w's bounding box is within other's bounding box
+			// and w is significantly smaller than other (>2x area difference)
+			if w.g.x >= other.g.x && w.g.y >= other.g.y &&
+				w.g.x+w.g.w <= other.g.x+other.g.w &&
+				w.g.y+w.g.h <= other.g.y+other.g.h &&
+				w.g.w*w.g.h < other.g.w*other.g.h/2 {
+				isOverlay = true
+				break
 			}
 		}
-		// Skip tiny/artifact windows (steamcompmgr, IME popups)
-		if g.w <= 5 || g.h <= 5 {
-			continue
-		}
-		if g.w > 0 && g.h > 0 {
-			log.Printf("active window: id=%d name=[%s] pos=%d,%d size=%dx%d",
-				id, name, g.x, g.y, g.w, g.h)
-			return g, true
+		if !isOverlay {
+			mainWins = append(mainWins, w)
 		}
 	}
+
+	// Pick the largest remaining window by ID (most recently opened).
+	var bestID int
+	var bestG windowGeometry
+	for _, w := range mainWins {
+		if w.id > bestID {
+			bestID = w.id
+			bestG = w.g
+		}
+	}
+	if bestID > 0 {
+		log.Printf("active window (newest): id=%d size=%dx%d", bestID, bestG.w, bestG.h)
+		return bestG, true
+	}
 	return windowGeometry{}, false
+}
+
+// queryWindow fetches geometry for a single window ID from the X server.
+func queryWindow(disp, xauth string, id int) (windowGeometry, bool) {
+	geo := exec.Command("/usr/bin/xdotool", "getwindowgeometry", fmt.Sprintf("%d", id))
+	geo.Env = withDisplay(disp, xauth)
+	geoOut, err := geo.Output()
+	if err != nil {
+		return windowGeometry{}, false
+	}
+	var g windowGeometry
+	for _, line := range strings.Split(strings.TrimSpace(string(geoOut)), "\n") {
+		line = strings.TrimSpace(line)
+		switch {
+		case strings.HasPrefix(line, "Position:"):
+			p := strings.TrimPrefix(line, "Position:")
+			p = strings.Split(p, "(")[0]
+			p = strings.TrimSpace(p)
+			parts := strings.Split(p, ",")
+			if len(parts) == 2 {
+				g.x, _ = strconv.Atoi(strings.TrimSpace(parts[0]))
+				g.y, _ = strconv.Atoi(strings.TrimSpace(parts[1]))
+			}
+		case strings.HasPrefix(line, "Geometry:"):
+			geoStr := strings.TrimPrefix(line, "Geometry:")
+			geoStr = strings.TrimSpace(geoStr)
+			parts := strings.Split(geoStr, "x")
+			if len(parts) == 2 {
+				gw, _ := strconv.Atoi(strings.TrimSpace(parts[0]))
+				gh, _ := strconv.Atoi(strings.TrimSpace(parts[1]))
+				g.w = gw
+				g.h = gh
+			}
+		}
+	}
+	if g.w == 0 || g.h == 0 {
+		return windowGeometry{}, false
+	}
+	return g, true
 }
 
 // getDisplaySize queries actual screen dimensions via xdotool getdisplaygeometry.
@@ -448,18 +527,18 @@ func updateWindowScale(disp, xauth string) bool {
 	var offX, offY float64
 
 	if aspectWindow >= aspectTarget {
-		// Window is wider than or equal to 16:9 — height is the constraint
+		// Window is wider than or equal to 16:9 — height is the constraint.
 		lbW = w
 		lbH = w / aspectTarget
-		// Letterbox on top and bottom
-		offY = (lbH - h) / 2.0
+		// Negative offset: shift viewport so TV (0,0) maps to top of visible area.
+		offY = -(lbH - h) / 2.0
 		offX = 0
 	} else {
-		// Window is taller than 16:9 — width is the constraint
+		// Window is taller than 16:9 — width is the constraint.
 		lbH = h
 		lbW = h * aspectTarget
-		// Letterbox on left and right
-		offX = (lbW - w) / 2.0
+		// Negative offset: shift viewport so TV (0,0) maps to left of visible area.
+		offX = -(lbW - w) / 2.0
 		offY = 0
 	}
 
