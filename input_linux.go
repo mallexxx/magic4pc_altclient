@@ -382,11 +382,23 @@ func getDisplaySize(disp, xauth string) (w, h int) {
 
 // updateWindowScale reads the active window's geometry and updates
 // scaleX/scaleY and offsetX/offsetY for proportional mouse mapping.
-// Falls back to display-level scale if getwindowgeometry fails.
+// Falls back to display-level scale if getwindowgeometry fails or returns
+// invalid data (<200×200 outside gamescope, or position artifacts like -1,-1).
 func updateWindowScale(disp, xauth string) bool {
 	g, ok := getWindowGeometry(disp, xauth)
 	if !ok {
-		// fallback: display-level scale
+		return updateScale(disp, xauth)
+	}
+
+	// Validate: reject tiny/artifact windows outside gamescope.
+	// In gamescope, small windows like alerts (288×89) are valid.
+	// On KDE desktop, anything <200×200 is likely a panel/widget popup.
+	if !isGamescopeSession() && (g.w < 200 || g.h < 200) {
+		return updateScale(disp, xauth)
+	}
+
+	// Reject obvious position artifacts.
+	if g.x < -50 || g.y < -50 {
 		return updateScale(disp, xauth)
 	}
 
