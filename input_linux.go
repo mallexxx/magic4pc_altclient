@@ -201,17 +201,18 @@ func sendSteamMenu() {
 }
 
 // activeDisplay returns the best X display for mouse injection and its xauth.
-// In KDE: returns the kwin_wayland Xwayland display.
-// In gamescope: returns :1 (game Xwayland) — the compositor's coordinate space
-// where mouse moves are rendered, even if X11 focus is on :0 (Steam BP).
+// In KDE: returns the kwin_wayland Xwayland display (found via argv[0]).
+// In gamescope: returns :1 (game Xwayland) — no kwin_wayland running.
+// Uses isGamescopeSession() instead of relying on getXDisplay returning empty,
+// because getXDisplay falls back to /tmp/.X11-unix sockets and may return :0
+// even when we're in a gamescope session.
 func activeDisplay() (disp, xauth string) {
 	disp, xauth = getXDisplay()
-	if disp != "" {
+	if disp != "" && !isGamescopeSession() {
 		return disp, xauth // KDE — kwin_wayland found
 	}
-	// Gamescope session: no kwin_wayland.
-	// :0 is Steam BP (Xwayland), :1 is game Xwayland.
-	// Mouse coordinate space is always on :1 in gamescope.
+	// Gamescope session or fallback display: use :1 (game Xwayland).
+	// :0 is Steam BP (Xwayland), :1 is game Xwayland where mouse moves.
 	log.Print("gamescope session: using :1 (game Xwayland)")
 	return ":1", xauth
 }
@@ -253,7 +254,8 @@ func withDisplay(disp, xauth string) []string {
 }
 
 // getXDisplay returns the active Xwayland display and xauth path by inspecting /proc.
-// Prefers kwin_wayland args, falls back to first /tmp/.X11-unix socket.
+// Checks argv[0] for kwin_wayland (process name, not grep/tool matches).
+// Falls back to first /tmp/.X11-unix socket.
 func getXDisplay() (display string, xauth string) {
 	matches, _ := filepath.Glob("/proc/*/cmdline")
 	for _, f := range matches {
@@ -262,14 +264,13 @@ func getXDisplay() (display string, xauth string) {
 			continue
 		}
 		args := bytes.Split(data, []byte{0})
-		isKwin := false
-		for _, a := range args {
-			if strings.Contains(string(a), "kwin_wayland") {
-				isKwin = true
-				break
-			}
+		if len(args) == 0 {
+			continue
 		}
-		if !isKwin {
+		// Check argv[0] only — must end with "kwin_wayland" to avoid matching
+		// grep/tool arguments that contain the string.
+		argv0 := string(args[0])
+		if !strings.HasSuffix(argv0, "kwin_wayland") {
 			continue
 		}
 		for i, a := range args {
