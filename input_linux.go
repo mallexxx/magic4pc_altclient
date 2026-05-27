@@ -30,23 +30,29 @@ func init() {
 
 // cmdCh carries all xdotool commands (keys, clicks).
 // moveCh carries mouse moves — buffered 1, drops stale coords.
+// xdoSwitchCh signals the worker to restart on a new display.
 var moveCh = make(chan [2]int, 1)
 var cmdCh = make(chan string, 64)
+var xdoSwitchCh = make(chan [2]string, 1)
 
 // inputInit starts the persistent xdotool worker goroutine and a
-// periodic scale-refresh goroutine so resolution changes (e.g. Proton
-// game mode) are picked up without restarting.
+// periodic goroutine that refreshes scale and switches display when
+// the active game display changes (e.g. game launched / exited).
 func inputInit() {
 	initXdoWorker()
 	go func() {
+		var lastDisp string
 		for {
 			time.Sleep(500 * time.Millisecond)
-			disp, xauth := getXDisplay()
-			if disp == "" {
-				disp = ":0"
+			disp, xauth := activeDisplay()
+			updateScale(disp, xauth)
+			if disp == lastDisp {
+				continue
 			}
-			if !updateScale(disp, xauth) {
-				updateScale(":1", xauth)
+			lastDisp = disp
+			select {
+			case xdoSwitchCh <- [2]string{disp, xauth}:
+			default:
 			}
 		}
 	}()
@@ -187,6 +193,58 @@ func sendSteamMenu() {
 	}
 }
 
+// activeDisplay returns the best X display for mouse injection and its xauth.
+// In gamescope: uses :1 if a game window is focused there, else :0 (Steam Big Picture).
+// In KDE: returns the kwin_wayland Xwayland display.
+func activeDisplay() (disp, xauth string) {
+	disp, xauth = getXDisplay()
+	if disp != "" {
+		return disp, xauth // KDE — kwin_wayland found
+	}
+	// Gamescope session: no kwin_wayland.
+	// Prefer :1 (game Xwayland) if it has a focused window.
+	if focusedWindowName(":1", xauth) != "" {
+		return ":1", xauth
+	}
+	return ":0", xauth
+}
+
+// focusedWindowName returns the focused window name on disp, or "" on failure.
+func focusedWindowName(disp, xauth string) string {
+	cmd := exec.Command(
+		"/usr/bin/xdotool", "getwindowfocus", "getwindowname",
+	)
+	cmd.Env = append(os.Environ(), "DISPLAY="+disp, "XAUTHORITY="+xauth)
+	out, err := cmd.Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// withDisplay returns env with DISPLAY and XAUTHORITY set, replacing any
+// existing values. C getenv() returns the first match, so we must not
+// append when the process env already has DISPLAY.
+func withDisplay(disp, xauth string) []string {
+	base := os.Environ()
+	result := make([]string, 0, len(base)+2)
+	for _, kv := range base {
+		key := kv
+		if i := strings.IndexByte(kv, '='); i >= 0 {
+			key = kv[:i]
+		}
+		if key == "DISPLAY" || key == "XAUTHORITY" {
+			continue
+		}
+		result = append(result, kv)
+	}
+	result = append(result, "DISPLAY="+disp)
+	if xauth != "" {
+		result = append(result, "XAUTHORITY="+xauth)
+	}
+	return result
+}
+
 // getXDisplay returns the active Xwayland display and xauth path by inspecting /proc.
 // Prefers kwin_wayland args, falls back to first /tmp/.X11-unix socket.
 func getXDisplay() (display string, xauth string) {
@@ -266,57 +324,12 @@ func getDisplaySize(disp, xauth string) (w, h int) {
 	return w, h
 }
 
-// getGamescopeOutputSize reads the -W and -H arguments from the running
-// gamescope process. These are the compositor OUTPUT dimensions, which stay
-// constant even when a game changes its internal rendering resolution.
-// Returns 0, 0 if gamescope is not found or args are missing.
-func getGamescopeOutputSize() (w, h int) {
-	matches, _ := filepath.Glob("/proc/*/cmdline")
-	for _, f := range matches {
-		data, err := os.ReadFile(f)
-		if err != nil {
-			continue
-		}
-		if !bytes.Contains(data, []byte("gamescope")) {
-			continue
-		}
-		args := bytes.Split(data, []byte{0})
-		for i, a := range args {
-			switch string(a) {
-			case "-W", "--width":
-				if i+1 < len(args) {
-					w, _ = strconv.Atoi(string(args[i+1]))
-				}
-			case "-H", "--height":
-				if i+1 < len(args) {
-					h, _ = strconv.Atoi(string(args[i+1]))
-				}
-			}
-		}
-		if w > 0 && h > 0 {
-			return w, h
-		}
-	}
-	return 0, 0
-}
-
-// updateScale reads the display size and updates scaleX/scaleY.
-// In a gamescope session, uses the gamescope output dimensions (-W/-H args)
-// so that game resolution changes (e.g. Proton dialogs) don't shrink the
-// mouse coordinate space. Returns false if size cannot be determined.
+// updateScale reads actual display size and updates scaleX/scaleY.
+// Returns false if size cannot be determined (scale unchanged).
 func updateScale(disp, xauth string) bool {
-	var w, h int
-	if isGamescopeSession() {
-		w, h = getGamescopeOutputSize()
-		if w == 0 || h == 0 {
-			// Gamescope found but no -W/-H yet; assume TV coord space.
-			w, h = int(tvWidth), int(tvHeight)
-		}
-	} else {
-		w, h = getDisplaySize(disp, xauth)
-		if w == 0 || h == 0 {
-			return false
-		}
+	w, h := getDisplaySize(disp, xauth)
+	if w == 0 || h == 0 {
+		return false
 	}
 	sx := float64(w) / tvWidth
 	sy := float64(h) / tvHeight
@@ -325,7 +338,8 @@ func updateScale(disp, xauth string) bool {
 	scaleX.Store(sx)
 	scaleY.Store(sy)
 	if sx != oldSx || sy != oldSy {
-		log.Printf("scale: %dx%d → %.4f×%.4f (was %.4f×%.4f)", w, h, sx, sy, oldSx, oldSy)
+		log.Printf("scale: %dx%d → %.4f×%.4f (was %.4f×%.4f)",
+			w, h, sx, sy, oldSx, oldSy)
 	}
 	return true
 }
@@ -373,10 +387,7 @@ func initXdoWorker() {
 				mu.Unlock()
 				if s == nil {
 					time.Sleep(time.Duration(500+attempts*500) * time.Millisecond)
-					disp, xauth := getXDisplay()
-					if disp == "" {
-						disp = ":0"
-					}
+					disp, xauth := activeDisplay()
 					startXdotool(disp, xauth)
 					continue
 				}
@@ -399,10 +410,7 @@ func initXdoWorker() {
 		}
 
 		// Initial start
-		disp, xauth := getXDisplay()
-		if disp == "" {
-			disp = ":0"
-		}
+		disp, xauth := activeDisplay()
 		startXdotool(disp, xauth)
 
 		for {
@@ -411,6 +419,8 @@ func initXdoWorker() {
 				write(fmt.Sprintf("mousemove %d %d", pos[0], pos[1]))
 			case line := <-cmdCh:
 				write(line)
+			case sw := <-xdoSwitchCh:
+				startXdotool(sw[0], sw[1])
 			}
 		}
 	}()
