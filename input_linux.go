@@ -201,19 +201,19 @@ func sendSteamMenu() {
 }
 
 // activeDisplay returns the best X display for mouse injection and its xauth.
-// In gamescope: uses :1 if a game window is focused there, else :0 (Steam Big Picture).
 // In KDE: returns the kwin_wayland Xwayland display.
+// In gamescope: returns :1 (game Xwayland) — the compositor's coordinate space
+// where mouse moves are rendered, even if X11 focus is on :0 (Steam BP).
 func activeDisplay() (disp, xauth string) {
 	disp, xauth = getXDisplay()
 	if disp != "" {
 		return disp, xauth // KDE — kwin_wayland found
 	}
 	// Gamescope session: no kwin_wayland.
-	// Prefer :1 (game Xwayland) if it has a focused window.
-	if focusedWindowName(":1", xauth) != "" {
-		return ":1", xauth
-	}
-	return ":0", xauth
+	// :0 is Steam BP (Xwayland), :1 is game Xwayland.
+	// Mouse coordinate space is always on :1 in gamescope.
+	log.Print("gamescope session: using :1 (game Xwayland)")
+	return ":1", xauth
 }
 
 // focusedWindowName returns the focused window name on disp, or "" on failure.
@@ -380,56 +380,14 @@ func getDisplaySize(disp, xauth string) (w, h int) {
 	return w, h
 }
 
-// updateWindowScale reads the active window's geometry and updates
-// scaleX/scaleY and offsetX/offsetY for proportional mouse mapping.
-// Falls back to display-level scale if getwindowgeometry fails or returns
-// invalid data (<200×200 outside gamescope, or position artifacts like -1,-1).
+// updateWindowScale — kept as wrapper for the polling goroutine.
+// Uses display-level scale (window geometry doesn't work in gamescope).
 func updateWindowScale(disp, xauth string) bool {
-	g, ok := getWindowGeometry(disp, xauth)
-	if !ok {
-		return updateScale(disp, xauth)
-	}
-
-	// Validate: reject tiny/artifact windows outside gamescope.
-	// In gamescope, small windows like alerts (288×89) are valid.
-	// On KDE desktop, anything <200×200 is likely a panel/widget popup.
-	if !isGamescopeSession() && (g.w < 200 || g.h < 200) {
-		return updateScale(disp, xauth)
-	}
-
-	// Reject obvious position artifacts.
-	if g.x < -50 || g.y < -50 {
-		return updateScale(disp, xauth)
-	}
-
-	// Active window found — scale TV coords (1920×1080) proportionally into the window.
-	// TV sends coordinates in 1920×1080 space. We map them to the window's local space:
-	//   x11_x = win_origin_x + tv_x * win_width / 1920
-	//   x11_y = win_origin_y + tv_y * win_height / 1080
-	sx := float64(g.w) / tvWidth
-	sy := float64(g.h) / tvHeight
-	ox := float64(g.x)
-	oy := float64(g.y)
-
-	oldSx := scaleX.Load().(float64)
-	oldSy := scaleY.Load().(float64)
-	oldOx := offsetX.Load().(float64)
-	oldOy := offsetY.Load().(float64)
-
-	scaleX.Store(sx)
-	scaleY.Store(sy)
-	offsetX.Store(ox)
-	offsetY.Store(oy)
-
-	if sx != oldSx || sy != oldSy || ox != oldOx || oy != oldOy {
-		log.Printf("window: pos=%d,%d size=%dx%d → scale=%.4f×%.4f offset=%.0f,%.0f",
-			g.x, g.y, g.w, g.h, sx, sy, ox, oy)
-	}
-	return true
+	return updateScale(disp, xauth)
 }
 
-// updateScale (fallback) reads actual display size and updates scaleX/scaleY.
-// Does NOT update offset — keeps it at 0 (no offset for full display).
+// updateScale reads current display size and updates scaleX/scaleY.
+// Resets offset to 0 (display-level coordinate space).
 func updateScale(disp, xauth string) bool {
 	w, h := getDisplaySize(disp, xauth)
 	if w == 0 || h == 0 {
@@ -444,7 +402,7 @@ func updateScale(disp, xauth string) bool {
 	offsetX.Store(0.0)
 	offsetY.Store(0.0)
 	if sx != oldSx || sy != oldSy {
-		log.Printf("scale (display): %dx%d → %.4f×%.4f (was %.4f×%.4f)",
+		log.Printf("scale: %dx%d → %.4f×%.4f (was %.4f×%.4f)",
 			w, h, sx, sy, oldSx, oldSy)
 	}
 	return true
