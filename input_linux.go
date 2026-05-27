@@ -321,46 +321,76 @@ type windowGeometry struct {
 	x, y, w, h int
 }
 
-// getWindowGeometry queries the active window's geometry via xdotool.
-// Returns ok=false if the command fails or the window has zero size.
+// getWindowGeometry finds the visible, non-trivial window on the display and
+// returns its position and size. Uses xdotool search --onlyvisible to enumerate
+// windows, skipping steamcompmgr, Default IME, and tiny 1×1 artifacts.
+// This works in gamescope where getactivewindow fails but windows exist.
 func getWindowGeometry(disp, xauth string) (windowGeometry, bool) {
-	cmd := exec.Command("/usr/bin/xdotool", "getactivewindow", "getwindowgeometry")
+	// List all visible windows
+	cmd := exec.Command("/usr/bin/xdotool", "search", "--onlyvisible", ".")
 	cmd.Env = withDisplay(disp, xauth)
 	out, err := cmd.Output()
 	if err != nil {
 		return windowGeometry{}, false
 	}
-	var g windowGeometry
-	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
-		line = strings.TrimSpace(line)
-		switch {
-		case strings.HasPrefix(line, "Position:"):
-			// "Position: 100,200 (screen: 100,200)"
-			p := strings.TrimPrefix(line, "Position:")
-			p = strings.Split(p, "(")[0]
-			p = strings.TrimSpace(p)
-			parts := strings.Split(p, ",")
-			if len(parts) == 2 {
-				g.x, _ = strconv.Atoi(strings.TrimSpace(parts[0]))
-				g.y, _ = strconv.Atoi(strings.TrimSpace(parts[1]))
-			}
-		case strings.HasPrefix(line, "Geometry:"):
-			// "Geometry: 288x89"
-			geo := strings.TrimPrefix(line, "Geometry:")
-			geo = strings.TrimSpace(geo)
-			parts := strings.Split(geo, "x")
-			if len(parts) == 2 {
-				gw, _ := strconv.Atoi(strings.TrimSpace(parts[0]))
-				gh, _ := strconv.Atoi(strings.TrimSpace(parts[1]))
-				g.w = gw
-				g.h = gh
+	ids := strings.Fields(strings.TrimSpace(string(out)))
+	for _, idStr := range ids {
+		id, err := strconv.Atoi(idStr)
+		if err != nil {
+			continue
+		}
+		// Get window name — skip known overlay/IME windows
+		nameCmd := exec.Command("/usr/bin/xdotool", "getwindowname", fmt.Sprintf("%d", id))
+		nameCmd.Env = withDisplay(disp, xauth)
+		nameOut, _ := nameCmd.Output()
+		name := strings.TrimSpace(string(nameOut))
+		if name == "steamcompmgr" || name == "Default IME" {
+			continue
+		}
+
+		// Get window geometry
+		geo := exec.Command("/usr/bin/xdotool", "getwindowgeometry", fmt.Sprintf("%d", id))
+		geo.Env = withDisplay(disp, xauth)
+		geoOut, err := geo.Output()
+		if err != nil {
+			continue
+		}
+		var g windowGeometry
+		for _, line := range strings.Split(strings.TrimSpace(string(geoOut)), "\n") {
+			line = strings.TrimSpace(line)
+			switch {
+			case strings.HasPrefix(line, "Position:"):
+				p := strings.TrimPrefix(line, "Position:")
+				p = strings.Split(p, "(")[0]
+				p = strings.TrimSpace(p)
+				parts := strings.Split(p, ",")
+				if len(parts) == 2 {
+					g.x, _ = strconv.Atoi(strings.TrimSpace(parts[0]))
+					g.y, _ = strconv.Atoi(strings.TrimSpace(parts[1]))
+				}
+			case strings.HasPrefix(line, "Geometry:"):
+				geoStr := strings.TrimPrefix(line, "Geometry:")
+				geoStr = strings.TrimSpace(geoStr)
+				parts := strings.Split(geoStr, "x")
+				if len(parts) == 2 {
+					gw, _ := strconv.Atoi(strings.TrimSpace(parts[0]))
+					gh, _ := strconv.Atoi(strings.TrimSpace(parts[1]))
+					g.w = gw
+					g.h = gh
+				}
 			}
 		}
+		// Skip tiny/artifact windows (steamcompmgr, IME popups)
+		if g.w <= 5 || g.h <= 5 {
+			continue
+		}
+		if g.w > 0 && g.h > 0 {
+			log.Printf("active window: id=%d name=[%s] pos=%d,%d size=%dx%d",
+				id, name, g.x, g.y, g.w, g.h)
+			return g, true
+		}
 	}
-	if g.w == 0 || g.h == 0 {
-		return windowGeometry{}, false
-	}
-	return g, true
+	return windowGeometry{}, false
 }
 
 // getDisplaySize queries actual screen dimensions via xdotool getdisplaygeometry.
@@ -381,10 +411,78 @@ func getDisplaySize(disp, xauth string) (w, h int) {
 	return w, h
 }
 
-// updateWindowScale — kept as wrapper for the polling goroutine.
-// Uses display-level scale (window geometry doesn't work in gamescope).
+// updateWindowScale computes the letterbox coordinate space for the active
+// window in gamescope. Gamescope renders the window at its native size (w×h)
+// but letterboxes it into a 16:9 viewport. The actual mouse coordinate space
+// is the letterbox viewport, not the display size.
+//
+//   letterbox_w = w  (window width stays)
+//   letterbox_h = w * 9/16  (height scaled to 16:9)
+//   offset_x = window.x
+//   offset_y = window.y + (letterbox_h - h) / 2
+//
+// Fallback: if no suitable window found or the window fills the display,
+// use display-level scale (like a full-screen game).
 func updateWindowScale(disp, xauth string) bool {
-	return updateScale(disp, xauth)
+	g, ok := getWindowGeometry(disp, xauth)
+	if !ok {
+		return updateScale(disp, xauth)
+	}
+
+	// Check if this is gamescope — only applies letterbox logic in gamescope
+	// where the compositor may letterbox windows. On KDE, use display scale.
+	if !isGamescopeSession() {
+		return updateScale(disp, xauth)
+	}
+
+	// Compute letterbox viewport.
+	// For a window w×h in a 16:9 viewport:
+	//   If w/h > 16/9: window is wider than viewport — letterbox on sides
+	//   If w/h < 16/9: window is taller than viewport — letterbox on top/bottom
+	w := float64(g.w)
+	h := float64(g.h)
+	aspectWindow := w / h
+	aspectTarget := tvWidth / tvHeight // 1920/1080 = 16:9
+
+	var lbW, lbH float64 // letterbox viewport dimensions
+	var offX, offY float64
+
+	if aspectWindow >= aspectTarget {
+		// Window is wider than or equal to 16:9 — height is the constraint
+		lbW = w
+		lbH = w / aspectTarget
+		// Letterbox on top and bottom
+		offY = (lbH - h) / 2.0
+		offX = 0
+	} else {
+		// Window is taller than 16:9 — width is the constraint
+		lbH = h
+		lbW = h * aspectTarget
+		// Letterbox on left and right
+		offX = (lbW - w) / 2.0
+		offY = 0
+	}
+
+	sx := lbW / tvWidth
+	sy := lbH / tvHeight
+	ox := float64(g.x) + offX
+	oy := float64(g.y) + offY
+
+	oldSx := scaleX.Load().(float64)
+	oldSy := scaleY.Load().(float64)
+	oldOx := offsetX.Load().(float64)
+	oldOy := offsetY.Load().(float64)
+
+	scaleX.Store(sx)
+	scaleY.Store(sy)
+	offsetX.Store(ox)
+	offsetY.Store(oy)
+
+	if sx != oldSx || sy != oldSy || ox != oldOx || oy != oldOy {
+		log.Printf("letterbox: win=%dx%d lb=%.0fx%.0f off=%.1f,%.1f → scale=%.4f×%.4f offset=%.1f,%.1f",
+			g.w, g.h, lbW, lbH, offX, offY, sx, sy, ox, oy)
+	}
+	return true
 }
 
 // updateScale reads current display size and updates scaleX/scaleY.
