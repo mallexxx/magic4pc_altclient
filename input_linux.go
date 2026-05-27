@@ -209,19 +209,43 @@ func sendSteamMenu() {
 
 // activeDisplay returns the best X display for mouse injection and its xauth.
 // In KDE: returns the kwin_wayland Xwayland display (found via argv[0]).
-// In gamescope: returns :1 (game Xwayland) — no kwin_wayland running.
-// Uses isGamescopeSession() instead of relying on getXDisplay returning empty,
-// because getXDisplay falls back to /tmp/.X11-unix sockets and may return :0
-// even when we're in a gamescope session.
+// In gamescope: returns :1 (game Xwayland) if there are visible game windows
+// (non-steamcompmgr), otherwise :0 (Steam BP). This handles the case where
+// steamcompmgr is always visible on :1 as a compositor surface but the actual
+// game/Steam UI is on :0.
 func activeDisplay() (disp, xauth string) {
 	disp, xauth = getXDisplay()
 	if disp != "" && !isGamescopeSession() {
 		return disp, xauth // KDE — kwin_wayland found
 	}
-	// Gamescope session or fallback display: use :1 (game Xwayland).
-	// :0 is Steam BP (Xwayland), :1 is game Xwayland where mouse moves.
-	log.Print("gamescope session: using :1 (game Xwayland)")
-	return ":1", xauth
+	// Gamescope session — check if :1 has any visible game windows.
+	// If the only visible window is steamcompmgr (2040x1080), use :0 (Steam BP).
+	cmd := exec.Command("/usr/bin/xdotool", "search", "--onlyvisible", ".")
+	cmd.Env = append(os.Environ(), "DISPLAY=:1")
+	out, _ := cmd.Output()
+	ids := strings.Fields(strings.TrimSpace(string(out)))
+	hasGameWin := false
+	for _, idStr := range ids {
+		id, err := strconv.Atoi(idStr)
+		if err != nil {
+			continue
+		}
+		nameCmd := exec.Command("/usr/bin/xdotool", "getwindowname", fmt.Sprintf("%d", id))
+		nameCmd.Env = append(os.Environ(), "DISPLAY=:1")
+		nameOut, _ := nameCmd.Output()
+		name := strings.TrimSpace(string(nameOut))
+		if name == "steamcompmgr" || name == "Default IME" || name == "" {
+			continue
+		}
+		hasGameWin = true
+		break
+	}
+	if hasGameWin {
+		log.Print("gamescope: using :1 (game Xwayland)")
+		return ":1", xauth
+	}
+	log.Print("gamescope: using :0 (Steam BP)")
+	return ":0", xauth
 }
 
 // focusedWindowName returns the focused window name on disp, or "" on failure.
@@ -511,6 +535,12 @@ func updateWindowScale(disp, xauth string) bool {
 	// Check if this is gamescope — only applies letterbox logic in gamescope
 	// where the compositor may letterbox windows. On KDE, use display scale.
 	if !isGamescopeSession() {
+		return updateScale(disp, xauth)
+	}
+
+	// If the window fills the entire display, no letterbox needed — use display scale.
+	dispW, dispH := getDisplaySize(disp, xauth)
+	if dispW > 0 && dispH > 0 && g.w >= dispW && g.h >= dispH {
 		return updateScale(disp, xauth)
 	}
 
