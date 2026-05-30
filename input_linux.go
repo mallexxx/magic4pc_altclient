@@ -21,8 +21,8 @@ import (
 // scaleX/scaleY: window size (or fallback display size) / TV coordinate space (1920×1080).
 // offsetX/offsetY: window position (origin offset), 0 when window is at (0,0).
 // Updated every 500ms via updateWindowScale.
-var scaleX atomic.Value // float64
-var scaleY atomic.Value // float64
+var scaleX atomic.Value  // float64
+var scaleY atomic.Value  // float64
 var offsetX atomic.Value // float64
 var offsetY atomic.Value // float64
 
@@ -519,10 +519,10 @@ func getDisplaySize(disp, xauth string) (w, h int) {
 // but letterboxes it into a 16:9 viewport. The actual mouse coordinate space
 // is the letterbox viewport, not the display size.
 //
-//   letterbox_w = w  (window width stays)
-//   letterbox_h = w * 9/16  (height scaled to 16:9)
-//   offset_x = window.x
-//   offset_y = window.y + (letterbox_h - h) / 2
+//	letterbox_w = w  (window width stays)
+//	letterbox_h = w * 9/16  (height scaled to 16:9)
+//	offset_x = window.x
+//	offset_y = window.y + (letterbox_h - h) / 2
 //
 // Fallback: if no suitable window found or the window fills the display,
 // use display-level scale (like a full-screen game).
@@ -532,15 +532,16 @@ func updateWindowScale(disp, xauth string) bool {
 		return updateScale(disp, xauth)
 	}
 
-	// Check if this is gamescope — only applies letterbox logic in gamescope
-	// where the compositor may letterbox windows. On KDE, use display scale.
+	// On KDE (non-gamescope), always use display-level scale.
 	if !isGamescopeSession() {
 		return updateScale(disp, xauth)
 	}
 
-	// If the window fills the entire display, no letterbox needed — use display scale.
+	// In gamescope: use display-level scale for full-screen or near-fullscreen windows.
+	// Only apply letterbox for small windows (alerts, dialogs) smaller than 50% of display.
 	dispW, dispH := getDisplaySize(disp, xauth)
-	if dispW > 0 && dispH > 0 && g.w >= dispW && g.h >= dispH {
+	if dispW > 0 && dispH > 0 &&
+		float64(g.w)*float64(g.h) >= float64(dispW)*float64(dispH)*0.5 {
 		return updateScale(disp, xauth)
 	}
 
@@ -556,7 +557,13 @@ func updateWindowScale(disp, xauth string) bool {
 	var lbW, lbH float64 // letterbox viewport dimensions
 	var offX, offY float64
 
-	if aspectWindow >= aspectTarget {
+	if g.w == 640 && g.h == 480 {
+		lbH = h
+		lbW = h * aspectTarget
+		// Negative offset: shift viewport so TV (0,0) maps to left of visible area.
+		offX = -(lbW - w) / 2.0
+		offY = -18
+	} else if aspectWindow >= aspectTarget {
 		// Window is wider than or equal to 16:9 — height is the constraint.
 		lbW = w
 		lbH = w / aspectTarget
@@ -572,15 +579,15 @@ func updateWindowScale(disp, xauth string) bool {
 		offY = 0
 	}
 
-	sx := lbW / tvWidth
-	sy := lbH / tvHeight
-	ox := float64(g.x) + offX
-	oy := float64(g.y) + offY
-
 	oldSx := scaleX.Load().(float64)
 	oldSy := scaleY.Load().(float64)
 	oldOx := offsetX.Load().(float64)
 	oldOy := offsetY.Load().(float64)
+
+	sx := lbW / tvWidth
+	sy := lbH / tvHeight
+	ox := float64(g.x) + offX
+	oy := float64(g.y) + offY
 
 	scaleX.Store(sx)
 	scaleY.Store(sy)

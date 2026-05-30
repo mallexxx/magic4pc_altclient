@@ -129,7 +129,8 @@ func connect(ctx context.Context, dev m4p.DeviceInfo) error {
 			case 404: // green
 				inputKey("Escape", pressed)
 			case 33: // Ch Up
-				inputKey("Prior", pressed)
+				// inputKey("Prior", pressed)
+				inputKey("a", pressed)
 			case 34: // Ch Down
 				inputKey("Next", pressed)
 			case 405: // yellow — platform-specific (Steam QAM / middle click)
@@ -141,7 +142,11 @@ func connect(ctx context.Context, dev m4p.DeviceInfo) error {
 			case 458: // GUIDE
 				inputClick("right", pressed)
 			default:
-				if key >= 32 && key < 127 {
+				if key >= 48 && key <= 57 {
+					// Digits 0-9 → F1-F10 (for games like Discworld Noir)
+					fn := key - 48 + 1 // 0→F1, 1→F2, ..., 9→F10
+					inputKey(fmt.Sprintf("F%d", fn), pressed)
+				} else if key >= 32 && key < 127 {
 					// ASCII range — send as character
 					inputKey(strings.ToLower(string(rune(key))), pressed)
 				}
