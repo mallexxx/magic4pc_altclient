@@ -48,7 +48,7 @@ func inputInit() {
 	go func() {
 		var lastDisp string
 		for {
-			time.Sleep(500 * time.Millisecond)
+						time.Sleep(3 * time.Second)
 			disp, xauth := activeDisplay()
 			updateWindowScale(disp, xauth)
 			if disp == lastDisp {
