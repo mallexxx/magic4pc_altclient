@@ -360,9 +360,7 @@ type windowGeometry struct {
 // getWindowGeometry finds the active (foreground) window on the display.
 // In gamescope, _NET_ACTIVE_WINDOW is unavailable, so we first try to find
 // the window under the mouse cursor via getmouselocation. If that fails or
-// returns a tiny window, we pick the window with the largest ID (most recently
-// opened — gamecope stacks new windows on top). Skips steamcompmgr, Default IME,
-// and tiny 1×1 artifacts.
+// returns the root window or a tiny window, we pick the newest suitable window.
 func getWindowGeometry(disp, xauth string) (windowGeometry, bool) {
 	// Strategy 1: window under mouse cursor
 	mouseCmd := exec.Command("/usr/bin/xdotool", "getmouselocation")
@@ -372,7 +370,7 @@ func getWindowGeometry(disp, xauth string) (windowGeometry, bool) {
 		for _, field := range strings.Fields(string(mouseOut)) {
 			if strings.HasPrefix(field, "window:") {
 				winID := strings.TrimPrefix(field, "window:")
-				if id, err := strconv.Atoi(winID); err == nil && id > 0 {
+				if id, err := strconv.Atoi(winID); err == nil && id > 0 && id != rootWindowID(disp, xauth) {
 					if g, ok := queryWindow(disp, xauth, id); ok && g.w >= minimumWindowSize && g.h >= minimumWindowSize {
 						log.Printf("active window (cursor): id=%d size=%dx%d", id, g.w, g.h)
 						return g, true
@@ -455,6 +453,19 @@ func getWindowGeometry(disp, xauth string) (windowGeometry, bool) {
 		return bestG, true
 	}
 	return windowGeometry{}, false
+}
+
+// X11 reports the root window under the cursor when it is outside a client window.
+func rootWindowID(disp, xauth string) int {
+	cmd := exec.Command("/usr/bin/xwininfo", "-root", "-int")
+	cmd.Env = withDisplay(disp, xauth)
+	out, err := cmd.Output()
+	if err != nil {
+		return 0
+	}
+	var id int
+	fmt.Sscanf(strings.TrimSpace(string(out)), "xwininfo: Window id: %d", &id)
+	return id
 }
 
 // queryWindow fetches geometry for a single window ID from the X server.
